@@ -1,0 +1,6 @@
+node_modules/
+.env
+whisperbox.db
+whisperbox.db-journal
+*.log
+.DS_Store
