@@ -10,27 +10,30 @@ const path = require("path");
 
 const app = express();
 
+// Use environment variable for port (Render sets this)
 const PORT = process.env.PORT || 3000;
 
+// Use environment variable for JWT secret
 const JWT_SECRET =
   process.env.JWT_SECRET ||
   "your-super-secret-jwt-key-change-this-in-production";
 
+// Get frontend URL from environment variable (for CORS)
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 
+// ========== MIDDLEWARE ==========
 app.use(helmet());
-
-// Dynamic CORS for production
 app.use(
   cors({
     origin: FRONTEND_URL,
     credentials: true,
   }),
 );
-
 app.use(morgan("dev"));
 app.use(express.json({ limit: "10mb" }));
 
+// ========== DATABASE SETUP ==========
+// Use /tmp directory on Render (ephemeral storage)
 let db;
 const dbPath =
   process.env.NODE_ENV === "production"
@@ -39,14 +42,9 @@ const dbPath =
 
 try {
   db = new Database(dbPath);
-  console.log(`Database connected at: ${dbPath}`);
-} catch (error) {
-  console.error("Database connection failed:", error);
-  process.exit(1);
-}
+  console.log(`✅ Database connected at: ${dbPath}`);
 
-// Create tables
-try {
+  // Create tables immediately
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -70,12 +68,13 @@ try {
     CREATE INDEX IF NOT EXISTS idx_messages_to_user ON messages(to_user_id);
     CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
   `);
-  console.log(" Tables created/verified");
+  console.log("✅ Tables created/verified");
 } catch (error) {
-  console.error(" Table creation failed:", error);
+  console.error("❌ Table creation failed:", error);
   process.exit(1);
 }
 
+// ========== HELPER FUNCTIONS ==========
 const generateUserId = () => {
   return `user_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`;
 };
@@ -84,12 +83,64 @@ const generateMessageId = () => {
   return `msg_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`;
 };
 
-// Register endpoint
+// ========== MIDDLEWARE ==========
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers["authorization"];
+  const token = authHeader && authHeader.split(" ")[1];
+
+  if (!token) {
+    return res.status(401).json({ error: "Access denied. No token provided." });
+  }
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) {
+      return res.status(403).json({ error: "Invalid or expired token." });
+    }
+    req.user = user;
+    next();
+  });
+}
+
+// ========== ROOT ROUTES ==========
+app.get("/", (req, res) => {
+  res.json({
+    message: "🚀 WhisperBox API is running!",
+    version: "1.0.0",
+    status: "active",
+    endpoints: {
+      health: "GET /health",
+      auth: {
+        register: "POST /api/auth/register",
+        login: "POST /api/auth/login",
+      },
+      users: {
+        search: "GET /api/users/search?q=username",
+        publicKey: "GET /api/users/:userId/public-key",
+      },
+      messages: {
+        send: "POST /api/messages",
+        get: "GET /api/messages",
+        conversations: "GET /api/conversations",
+      },
+    },
+  });
+});
+
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+    database: "connected",
+  });
+});
+
+// ========== AUTH ROUTES ==========
 app.post("/api/auth/register", async (req, res) => {
   console.log("📝 Registration request received for:", req.body.username);
 
   try {
-    const { id, username, password, publicKey } = req.body;
+    const { username, password, publicKey } = req.body;
 
     if (!username || !password) {
       return res.status(400).json({
@@ -118,7 +169,7 @@ app.post("/api/auth/register", async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const userId = id || generateUserId();
+    const userId = generateUserId();
     let publicKeyString = null;
 
     if (publicKey) {
@@ -130,18 +181,9 @@ app.post("/api/auth/register", async (req, res) => {
       VALUES (?, ?, ?, ?)
     `);
 
-    const result = insertStmt.run(
-      userId,
-      username,
-      hashedPassword,
-      publicKeyString,
-    );
+    insertStmt.run(userId, username, hashedPassword, publicKeyString);
 
-    if (result.changes === 0) {
-      throw new Error("Failed to insert user");
-    }
-
-    console.log(" User created successfully:", userId);
+    console.log("✅ User created successfully:", userId);
 
     const token = jwt.sign({ id: userId, username: username }, JWT_SECRET, {
       expiresIn: "7d",
@@ -154,7 +196,7 @@ app.post("/api/auth/register", async (req, res) => {
       user: { id: userId, username: username },
     });
   } catch (error) {
-    console.error(" Registration error:", error);
+    console.error("❌ Registration error:", error);
     res.status(500).json({
       error: "Internal server error",
       message: error.message,
@@ -162,7 +204,6 @@ app.post("/api/auth/register", async (req, res) => {
   }
 });
 
-// Login endpoint
 app.post("/api/auth/login", async (req, res) => {
   console.log("🔐 Login request for:", req.body.username);
 
@@ -192,7 +233,7 @@ app.post("/api/auth/login", async (req, res) => {
       { expiresIn: "7d" },
     );
 
-    console.log(" Login successful:", username);
+    console.log("✅ Login successful:", username);
     res.json({
       success: true,
       message: "Login successful",
@@ -200,12 +241,38 @@ app.post("/api/auth/login", async (req, res) => {
       user: { id: user.id, username: user.username },
     });
   } catch (error) {
-    console.error(" Login error:", error);
+    console.error("❌ Login error:", error);
     res.status(500).json({ error: "Internal server error" });
   }
 });
 
-// Get user's public key
+// ========== USER ROUTES ==========
+app.get("/api/users/search", authenticateToken, (req, res) => {
+  try {
+    const { q } = req.query;
+    if (!q || q.length < 1) {
+      return res
+        .status(400)
+        .json({ error: "Search query must be at least 1 character" });
+    }
+
+    const users = db
+      .prepare(
+        `
+        SELECT id, username FROM users 
+        WHERE username LIKE ? AND id != ?
+        LIMIT 10
+      `,
+      )
+      .all(`%${q}%`, req.user.id);
+
+    res.json({ users });
+  } catch (error) {
+    console.error("Error searching users:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
 app.get("/api/users/:userId/public-key", authenticateToken, (req, res) => {
   try {
     const { userId } = req.params;
@@ -234,36 +301,14 @@ app.get("/api/users/:userId/public-key", authenticateToken, (req, res) => {
   }
 });
 
-// Search users by username
-app.get("/api/users/search", authenticateToken, (req, res) => {
-  try {
-    const { q } = req.query;
-    if (!q || q.length < 1) {
-      return res
-        .status(400)
-        .json({ error: "Search query must be at least 1 character" });
-    }
-
-    const users = db
-      .prepare(
-        `
-        SELECT id, username FROM users 
-        WHERE username LIKE ? AND id != ?
-        LIMIT 10
-      `,
-      )
-      .all(`%${q}%`, req.user.id);
-
-    res.json({ users });
-  } catch (error) {
-    console.error("Error searching users:", error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-// Send message
+// ========== MESSAGE ROUTES ==========
 app.post("/api/messages", authenticateToken, (req, res) => {
-  console.log(" Sending message from:", req.user.id, "to:", req.body.toUserId);
+  console.log(
+    "📨 Sending message from:",
+    req.user.id,
+    "to:",
+    req.body.toUserId,
+  );
 
   try {
     const { toUserId, encryptedContent, originalText } = req.body;
@@ -283,26 +328,20 @@ app.post("/api/messages", authenticateToken, (req, res) => {
 
     const messageId = generateMessageId();
 
-    const result = db
-      .prepare(
-        `
-        INSERT INTO messages (id, from_user_id, to_user_id, encrypted_content, original_text)
-        VALUES (?, ?, ?, ?, ?)
-      `,
-      )
-      .run(
-        messageId,
-        fromUserId,
-        toUserId,
-        encryptedContent,
-        originalText || null,
-      );
+    db.prepare(
+      `
+      INSERT INTO messages (id, from_user_id, to_user_id, encrypted_content, original_text)
+      VALUES (?, ?, ?, ?, ?)
+    `,
+    ).run(
+      messageId,
+      fromUserId,
+      toUserId,
+      encryptedContent,
+      originalText || null,
+    );
 
-    if (result.changes === 0) {
-      throw new Error("Failed to insert message");
-    }
-
-    console.log(" Message saved:", messageId);
+    console.log("✅ Message saved:", messageId);
 
     const sender = db
       .prepare("SELECT username FROM users WHERE id = ?")
@@ -328,11 +367,10 @@ app.post("/api/messages", authenticateToken, (req, res) => {
   }
 });
 
-// Get messages
 app.get("/api/messages", authenticateToken, (req, res) => {
   try {
     const userId = req.user.id;
-    console.log(" Fetching messages for user:", userId);
+    console.log("📥 Fetching messages for user:", userId);
 
     const messages = db
       .prepare(
@@ -355,7 +393,7 @@ app.get("/api/messages", authenticateToken, (req, res) => {
       )
       .all(userId, userId);
 
-    console.log(` Found ${messages.length} messages for user ${userId}`);
+    console.log(`📨 Found ${messages.length} messages`);
     res.json({ messages });
   } catch (error) {
     console.error("Error fetching messages:", error);
@@ -363,11 +401,10 @@ app.get("/api/messages", authenticateToken, (req, res) => {
   }
 });
 
-// Get conversations list
 app.get("/api/conversations", authenticateToken, (req, res) => {
   try {
     const userId = req.user.id;
-    console.log(" Fetching conversations for user:", userId);
+    console.log("💬 Fetching conversations for user:", userId);
 
     const conversations = db
       .prepare(
@@ -402,34 +439,12 @@ app.get("/api/conversations", authenticateToken, (req, res) => {
       )
       .all(userId, userId, userId, userId, userId, userId, userId, userId);
 
-    console.log(` Found ${conversations.length} conversations`);
+    console.log(`💬 Found ${conversations.length} conversations`);
     res.json({ conversations });
   } catch (error) {
     console.error("Error fetching conversations:", error);
     res.status(500).json({ error: "Internal server error" });
   }
-});
-
-function authenticateToken(req, res, next) {
-  const authHeader = req.headers["authorization"];
-  const token = authHeader && authHeader.split(" ")[1];
-
-  if (!token) {
-    return res.status(401).json({ error: "Access denied. No token provided." });
-  }
-
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) {
-      return res.status(403).json({ error: "Invalid or expired token." });
-    }
-    req.user = user;
-    next();
-  });
-}
-
-// Health check endpoint (useful for monitoring)
-app.get("/health", (req, res) => {
-  res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
 });
 
 // Error handling middleware
@@ -440,6 +455,17 @@ app.use((err, req, res, next) => {
 
 // Start server
 app.listen(PORT, () => {
-  console.log(`\n Server running on http://localhost:${PORT}`);
+  console.log(`\n🚀 Server running on http://localhost:${PORT}`);
+  console.log(`📝 API endpoints:`);
+  console.log(`   GET    /`);
+  console.log(`   GET    /health`);
+  console.log(`   POST   /api/auth/register`);
+  console.log(`   POST   /api/auth/login`);
+  console.log(`   GET    /api/users/:userId/public-key`);
+  console.log(`   GET    /api/users/search`);
+  console.log(`   POST   /api/messages`);
+  console.log(`   GET    /api/messages`);
+  console.log(`   GET    /api/conversations`);
+  console.log(`\n✅ Ready to accept connections\n`);
   console.log(`🔗 CORS enabled for: ${FRONTEND_URL}`);
 });
